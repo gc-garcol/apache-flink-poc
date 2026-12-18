@@ -1,0 +1,17 @@
+# Override bật JDWP cho remote debug:
+#   docker compose -f docker-compose.yml -f docker-compose.debug.yml --profile flink up -d
+# TaskManager (nơi chạy code operator): localhost:5005
+# JobManager  (main(), job graph, enumerator): localhost:5006
+# Dùng FLINK_ENV_JAVA_OPTS_JM/TM (bin/config.sh đọc trực tiếp) để không phải lặp lại FLINK_PROPERTIES.
+services:
+  jobmanager:
+    ports:
+      - "5006:5006"
+    environment:
+      FLINK_ENV_JAVA_OPTS_JM: -agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=*:5006
+
+  taskmanager:
+    ports:
+      - "5005:5005"
+    environment:
+      FLINK_ENV_JAVA_OPTS_TM: -agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=*:5005

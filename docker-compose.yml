@@ -1,0 +1,137 @@
+name: flink-poc
+
+# Credentials của RustFS (S3). Chỉ dùng cho dev; override bằng biến môi trường hoặc file .env.
+x-s3-credentials:
+  access-key: &s3-access-key ${S3_ACCESS_KEY:-flinkadmin}
+  secret-key: &s3-secret-key ${S3_SECRET_KEY:-flinkadmin-secret}
+
+x-flink-common: &flink-common
+  image: flink:2.3.1-java21
+  profiles: [flink]
+  volumes:
+    - ./build/libs:/opt/jobs:ro   # fat-jar từ ./gradlew shadowJar
+  networks: [flink-poc]
+  depends_on:
+    rustfs-init: { condition: service_completed_successfully }
+  environment:
+    # Plugin S3 cho checkpoint/savepoint. Presto: khuyên dùng cho checkpoint (Hadoop S3A dùng cho FileSink).
+    ENABLE_BUILT_IN_PLUGINS: flink-s3-fs-presto-2.3.1.jar
+    S3_ACCESS_KEY: *s3-access-key
+    S3_SECRET_KEY: *s3-secret-key
+    # Mỗi dòng "key: value", không có comment. Giá trị được envsubst nên dùng được $${VAR}.
+    # Giải thích từng option: README > Checkpoint.
+    FLINK_PROPERTIES: |
+      jobmanager.rpc.address: jobmanager
+      parallelism.default: 1
+      taskmanager.numberOfTaskSlots: 2
+      state.backend.type: rocksdb
+      execution.checkpointing.incremental: true
+      execution.checkpointing.dir: s3://${CHECKPOINT_BUCKET:-flink}/checkpoints
+      execution.checkpointing.savepoint-dir: s3://${CHECKPOINT_BUCKET:-flink}/savepoints
+      execution.checkpointing.interval: 10s
+      execution.checkpointing.min-pause: 5s
+      execution.checkpointing.timeout: 5min
+      execution.checkpointing.mode: EXACTLY_ONCE
+      execution.checkpointing.max-concurrent-checkpoints: 1
+      execution.checkpointing.tolerable-failed-checkpoints: 3
+      execution.checkpointing.num-retained: 3
+      execution.checkpointing.externalized-checkpoint-retention: RETAIN_ON_CANCELLATION
+      execution.checkpointing.unaligned.enabled: true
+      execution.checkpointing.aligned-checkpoint-timeout: 30s
+      restart-strategy.type: exponential-delay
+      pipeline.auto-generate-uids: false
+      s3.endpoint: http://rustfs:9000
+      s3.path.style.access: true
+      s3.access-key: $${S3_ACCESS_KEY}
+      s3.secret-key: $${S3_SECRET_KEY}
+
+services:
+  redpanda:
+    image: redpandadata/redpanda:v26.1.22
+    command:
+      - redpanda start
+      - --mode dev-container
+      - --smp 1
+      - --kafka-addr internal://0.0.0.0:9092,external://0.0.0.0:19092
+      - --advertise-kafka-addr internal://redpanda:9092,external://localhost:19092
+      - --schema-registry-addr internal://0.0.0.0:8081,external://0.0.0.0:18081
+    ports:
+      - "19092:19092"   # Kafka API cho host (IntelliJ)
+      - "18081:18081"   # Schema registry
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster health | grep -E 'Healthy:.+true' || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    networks: [flink-poc]
+
+  redpanda-init:
+    image: redpandadata/redpanda:v26.1.22
+    depends_on:
+      redpanda: { condition: service_healthy }
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        rpk -X brokers=redpanda:9092 topic create words-input word-count-output -p 2 || true
+    networks: [flink-poc]
+
+  console:
+    image: redpandadata/console:v3.15.0
+    environment:
+      KAFKA_BROKERS: redpanda:9092
+    ports:
+      - "8080:8080"     # Redpanda Console UI
+    depends_on:
+      redpanda: { condition: service_healthy }
+    networks: [flink-poc]
+
+  # ---- RustFS (S3-compatible) — lưu checkpoint/savepoint của Flink ----
+  rustfs:
+    image: rustfs/rustfs:1.0.7
+    profiles: [flink]
+    environment:
+      RUSTFS_ACCESS_KEY: *s3-access-key
+      RUSTFS_SECRET_KEY: *s3-secret-key
+      RUSTFS_CONSOLE_ENABLE: "true"
+    ports:
+      - "9000:9000"     # S3 API
+      - "9001:9001"     # RustFS Console
+    volumes:
+      - rustfs-data:/data   # checkpoint còn lại sau "down"; xoá bằng "down -v"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:9000/health/ready"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    networks: [flink-poc]
+
+  rustfs-init:
+    image: rustfs/rustfs:1.0.7
+    profiles: [flink]
+    depends_on:
+      rustfs: { condition: service_healthy }
+    environment:
+      RC_HOST_s3: http://${S3_ACCESS_KEY:-flinkadmin}:${S3_SECRET_KEY:-flinkadmin-secret}@rustfs:9000
+    entrypoint: ["rc", "bucket", "create", "s3/${CHECKPOINT_BUCKET:-flink}", "--ignore-existing"]
+    networks: [flink-poc]
+
+  # ---- Flink standalone (session cluster) — dùng cho integration test ----
+  # Profile "flink": local dev chỉ cần Redpanda, chạy job trong IntelliJ.
+  jobmanager:
+    <<: *flink-common
+    command: jobmanager
+    ports:
+      - "${FLINK_UI_PORT:-8081}:8081"   # Flink Web UI / REST
+
+  taskmanager:
+    <<: *flink-common
+    command: taskmanager
+    depends_on:
+      jobmanager: { condition: service_started }
+      rustfs-init: { condition: service_completed_successfully }
+
+networks:
+  flink-poc: {}
+
+volumes:
+  rustfs-data: {}
