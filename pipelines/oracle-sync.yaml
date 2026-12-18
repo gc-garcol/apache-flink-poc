@@ -1,0 +1,51 @@
+# Flink CDC 3.7 pipeline: đồng bộ mọi bảng APP.SYNC_* từ oracle-source sang oracle-target,
+# có schema evolution (DDL ở nguồn được áp dụng sang đích).
+# Submit: ./scripts/submit-pipeline.sh pipelines/oracle-sync.yaml
+
+source:
+  type: oracle
+  name: Oracle source (APP.SYNC_*)
+  hostname: oracle-source
+  port: 1521
+  username: c##flinkcdc          # common user, LogMiner chạy ở CDB root
+  password: flinkcdc
+  # Với CDB/PDB, cả 3 option đều trỏ về PDB:
+  # - database = PDB: TableId của snapshot (catalog) phải trùng catalog Debezium dùng khi stream trong PDB,
+  #   nếu không schema của snapshot không được dùng lại -> DDL trên bảng chưa có DML sau khi stream bị mất.
+  # - jdbc.url = service của PDB: snapshot/tìm bảng phải chạy trong PDB (ALL_TABLES ở CDB root không thấy bảng).
+  # - pdb.name: Debezium tự chuyển sang CDB$ROOT khi chạy LogMiner (cần common user c##...).
+  database: FREEPDB1
+  jdbc.url: jdbc:oracle:thin:@//oracle-source:1521/FREEPDB1
+  debezium.database.pdb.name: FREEPDB1
+  # Regex <schema>.<bảng>: dấu "." đầu tiên là dấu phân cách, ".*" của regex phải escape thành "\.*"
+  tables: APP.SYNC_\.*
+  scan.startup.mode: initial     # snapshot toàn bộ rồi stream từ redo log
+  # redo_log_catalog: LogMiner theo được DDL (online_catalog nhanh hơn nhưng không thấy schema change)
+  debezium.log.mining.strategy: redo_log_catalog
+
+sink:
+  type: oracle-jdbc              # sink tự viết: src/cdc/java/com/example/flink/cdc/oracle
+  name: Oracle target
+  url: jdbc:oracle:thin:@//oracle-target:1521/FREEPDB1
+  username: app
+  password: app
+  sink.buffer-flush.max-rows: 1000
+  sink.buffer-flush.interval: 1s
+  # Bật tất cả loại schema change (mode evolve không loại event nào, liệt kê ra cho rõ)
+  include.schema.changes:
+    - create.table
+    - add.column
+    - alter.column.type
+    - drop.column
+    - rename.column
+    - truncate.table
+    - drop.table
+    - alter.table.comment
+
+pipeline:
+  name: oracle-sync
+  parallelism: 1
+  # evolve: áp dụng mọi schema change sang đích; lỗi khi áp dụng -> failover (không âm thầm bỏ qua)
+  schema.change.behavior: evolve
+  # UID cố định cho mọi operator: cần cho savepoint/restore, và cluster đặt pipeline.auto-generate-uids: false
+  operator.uid.prefix: oracle-sync

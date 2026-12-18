@@ -1,0 +1,50 @@
+#!/bin/bash
+# Chạy 1 lần khi khởi tạo DB nguồn: bật ARCHIVELOG + supplemental logging,
+# tạo common user c##flinkcdc cho Flink CDC (LogMiner). Tham khảo: Flink CDC Oracle connector docs.
+set -euo pipefail
+mkdir -p /opt/oracle/oradata/recovery_area
+
+sqlplus -s / as sysdba <<'SQL'
+WHENEVER SQLERROR EXIT SQL.SQLCODE
+ALTER SYSTEM SET db_recovery_file_dest_size = 10G;
+ALTER SYSTEM SET db_recovery_file_dest = '/opt/oracle/oradata/recovery_area' SCOPE = SPFILE;
+SHUTDOWN IMMEDIATE
+STARTUP MOUNT
+ALTER DATABASE ARCHIVELOG;
+ALTER DATABASE OPEN;
+ALTER PLUGGABLE DATABASE ALL OPEN;
+ALTER PLUGGABLE DATABASE ALL SAVE STATE;
+
+-- Minimal supplemental logging ở mức database (bắt buộc cho LogMiner)
+ALTER DATABASE ADD SUPPLEMENTAL LOG DATA;
+
+CREATE USER c##flinkcdc IDENTIFIED BY flinkcdc DEFAULT TABLESPACE users QUOTA UNLIMITED ON users CONTAINER = ALL;
+GRANT CREATE SESSION, SET CONTAINER TO c##flinkcdc CONTAINER = ALL;
+GRANT SELECT ON V_$DATABASE TO c##flinkcdc CONTAINER = ALL;
+GRANT FLASHBACK ANY TABLE, SELECT ANY TABLE, SELECT ANY TRANSACTION, LOCK ANY TABLE TO c##flinkcdc CONTAINER = ALL;
+-- Incremental snapshot: chunk splitter chạy "ANALYZE TABLE ... COMPUTE STATISTICS"
+GRANT ANALYZE ANY TO c##flinkcdc CONTAINER = ALL;
+GRANT SELECT_CATALOG_ROLE, EXECUTE_CATALOG_ROLE TO c##flinkcdc CONTAINER = ALL;
+GRANT LOGMINING TO c##flinkcdc CONTAINER = ALL;
+GRANT CREATE TABLE, CREATE SEQUENCE TO c##flinkcdc CONTAINER = ALL;
+GRANT EXECUTE ON DBMS_LOGMNR TO c##flinkcdc CONTAINER = ALL;
+GRANT EXECUTE ON DBMS_LOGMNR_D TO c##flinkcdc CONTAINER = ALL;
+GRANT SELECT ON V_$LOG TO c##flinkcdc CONTAINER = ALL;
+GRANT SELECT ON V_$LOG_HISTORY TO c##flinkcdc CONTAINER = ALL;
+GRANT SELECT ON V_$LOGMNR_LOGS TO c##flinkcdc CONTAINER = ALL;
+GRANT SELECT ON V_$LOGMNR_CONTENTS TO c##flinkcdc CONTAINER = ALL;
+GRANT SELECT ON V_$LOGMNR_PARAMETERS TO c##flinkcdc CONTAINER = ALL;
+GRANT SELECT ON V_$LOGFILE TO c##flinkcdc CONTAINER = ALL;
+GRANT SELECT ON V_$ARCHIVED_LOG TO c##flinkcdc CONTAINER = ALL;
+GRANT SELECT ON V_$ARCHIVE_DEST_STATUS TO c##flinkcdc CONTAINER = ALL;
+GRANT SELECT ON V_$TRANSACTION TO c##flinkcdc CONTAINER = ALL;
+GRANT SELECT ON V_$MYSTAT TO c##flinkcdc CONTAINER = ALL;
+GRANT SELECT ON V_$STATNAME TO c##flinkcdc CONTAINER = ALL;
+
+-- Bảng flush LGWR của Debezium. Tạo sẵn ở CDB root: job kết nối vào PDB (option 'url') nên Debezium
+-- tự tạo bảng trong PDB, nhưng lại UPDATE nó ở CDB root -> ORA-00942 nếu không tạo sẵn.
+CREATE TABLE c##flinkcdc.LOG_MINING_FLUSH (LAST_SCN NUMBER(19,0));
+INSERT INTO c##flinkcdc.LOG_MINING_FLUSH VALUES (0);
+COMMIT;
+EXIT
+SQL

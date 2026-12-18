@@ -5,17 +5,36 @@ x-s3-credentials:
   access-key: &s3-access-key ${S3_ACCESS_KEY:-flinkadmin}
   secret-key: &s3-secret-key ${S3_SECRET_KEY:-flinkadmin-secret}
 
+x-oracle-common: &oracle-common
+  # Có bản arm64; CDB FREE, PDB FREEPDB1. Pin 23.9: từ 23.26 banner đổi thành "Oracle AI Database 26ai",
+  # Debezium 1.9 (trong Flink CDC 3.7) không đọc được version -> "Failed to resolve Oracle database version".
+  image: gvenzl/oracle-free:23.9-slim-faststart
+  profiles: [oracle]
+  environment:
+    ORACLE_PASSWORD: ${ORACLE_PASSWORD:-oracle}   # password của SYS/SYSTEM
+  healthcheck:
+    test: ["CMD", "healthcheck.sh"]
+    interval: 5s
+    timeout: 5s
+    retries: 60
+    start_period: 30s
+  networks: [flink-poc]
+
 x-flink-common: &flink-common
-  image: flink:2.3.1-java21
+  # Flink 2.2.2 + Flink CDC 3.7 CLI (docker/flink/Dockerfile)
+  image: flink-poc/flink:2.2.2-cdc3.7.0
+  build: ./docker/flink
   profiles: [flink]
   volumes:
     - ./build/libs:/opt/jobs:ro   # fat-jar từ ./gradlew shadowJar
+    - ./build/cdc-lib:/opt/flink-cdc/lib/connectors:ro   # connector Oracle (source + sink) từ ./gradlew cdcConnectorJar
+    - ./pipelines:/opt/flink-cdc/pipelines:ro            # pipeline YAML
   networks: [flink-poc]
   depends_on:
     rustfs-init: { condition: service_completed_successfully }
   environment:
     # Plugin S3 cho checkpoint/savepoint. Presto: khuyên dùng cho checkpoint (Hadoop S3A dùng cho FileSink).
-    ENABLE_BUILT_IN_PLUGINS: flink-s3-fs-presto-2.3.1.jar
+    ENABLE_BUILT_IN_PLUGINS: flink-s3-fs-presto-2.2.2.jar
     S3_ACCESS_KEY: *s3-access-key
     S3_SECRET_KEY: *s3-secret-key
     # Mỗi dòng "key: value", không có comment. Giá trị được envsubst nên dùng được $${VAR}.
@@ -24,6 +43,8 @@ x-flink-common: &flink-common
       jobmanager.rpc.address: jobmanager
       parallelism.default: 1
       taskmanager.numberOfTaskSlots: 2
+      jobmanager.memory.process.size: 1024m
+      taskmanager.memory.process.size: 1536m
       state.backend.type: rocksdb
       execution.checkpointing.incremental: true
       execution.checkpointing.dir: s3://${CHECKPOINT_BUCKET:-flink}/checkpoints
@@ -40,6 +61,7 @@ x-flink-common: &flink-common
       execution.checkpointing.aligned-checkpoint-timeout: 30s
       restart-strategy.type: exponential-delay
       pipeline.auto-generate-uids: false
+      classloader.parent-first-patterns.additional: oracle.
       s3.endpoint: http://rustfs:9000
       s3.path.style.access: true
       s3.access-key: $${S3_ACCESS_KEY}
@@ -115,6 +137,27 @@ services:
     entrypoint: ["rc", "bucket", "create", "s3/${CHECKPOINT_BUCKET:-flink}", "--ignore-existing"]
     networks: [flink-poc]
 
+  # ---- Oracle (profile "oracle") — 2 DB cho pipeline CDC: oracle-source -> oracle-target ----
+  # Init script chỉ chạy lần đầu (volume trống). Sửa script thì "down -v" để khởi tạo lại.
+  oracle-source:
+    <<: *oracle-common
+    ports:
+      - "1521:1521"
+    volumes:
+      - oracle-source-data:/opt/oracle/oradata
+      - ./docker/oracle/enable-logminer.sh:/container-entrypoint-initdb.d/01-enable-logminer.sh:ro
+      - ./docker/oracle/resize-redo.sql:/container-entrypoint-initdb.d/01b-resize-redo.sql:ro
+      - ./docker/oracle/app-user.sql:/container-entrypoint-initdb.d/02-app-user.sql:ro
+      - ./docker/oracle/source-tables.sql:/container-entrypoint-initdb.d/03-source-tables.sql:ro
+
+  oracle-target:
+    <<: *oracle-common
+    ports:
+      - "1522:1521"
+    volumes:
+      - oracle-target-data:/opt/oracle/oradata
+      - ./docker/oracle/app-user.sql:/container-entrypoint-initdb.d/01-app-user.sql:ro   # bảng do pipeline tự tạo
+
   # ---- Flink standalone (session cluster) — dùng cho integration test ----
   # Profile "flink": local dev chỉ cần Redpanda, chạy job trong IntelliJ.
   jobmanager:
@@ -135,3 +178,5 @@ networks:
 
 volumes:
   rustfs-data: {}
+  oracle-source-data: {}
+  oracle-target-data: {}
